@@ -186,6 +186,58 @@ console.log(await res.json());
 
 ---
 
+
+---
+
+# 🆕 v0.2 Differentiation Features (P1–P4)
+
+## P1: Multi-model counting — `POST /utc/v0/count/multi`
+
+Counts one text for several models in a single call and returns them
+side by side in the usual `result + meta` format.
+
+```bash
+curl -X POST "http://127.0.0.1:8000/utc/v0/count/multi" -H "Content-Type: application/json" -d '{"text":"これはテストです","models":["gpt-4o","gpt-4","claude"],"cost":true}'
+```
+
+- Models backed by a public tokenizer (tiktoken) return
+  `"method": "exact"` with their `encoding`.
+- Models whose tokenizer is **not** public (e.g. `claude`, `gemini`,
+  `llama`, `mistral`) return `"method": "approximate"`, `"encoding": null`
+  and a `note`. These are character-based heuristic estimates, **not**
+  vendor token counts. Measured error rates by input type are recorded
+  in `docs/APPROX_ERROR.md`.
+- The response also reports `characters` and `bytes` (UTF-8) next to the
+  token counts (P4). Japanese text tokenizes very differently across
+  encodings (cl100k_base needs far more tokens than o200k_base), and
+  heuristic estimates tend to have larger errors for Japanese and code.
+
+## P2: Cost estimation (`cost: true`)
+
+With `cost: true`, each result entry gains a `cost` block with USD and
+JPY estimates. Every cost block always includes `price_source`,
+`price_as_of`, and the `fx` rate with its own `source` and `as_of`, so
+figures can be verified. Models without a verified price are returned
+with `price_available: false` and are not estimated. Output tokens are
+only included when the caller passes `output_tokens`.
+
+## P3: Chat format — `POST /utc/v0/count/chat`
+
+Accepts an OpenAI-style `messages` array and returns the effective
+token count split into `content_tokens` and `overhead_tokens`, with a
+per-message breakdown. The overhead rule follows the OpenAI Cookbook
+(3 tokens per message, +1 with a name, +3 priming tokens); the rule
+used is always stated in the response `note`. For non-OpenAI models
+the result is marked `approximate`.
+
+## ⚠️ Tokenizer counts are not billed tokens
+
+Counts returned by this API are computed with the public tokenizer
+(tiktoken) or a heuristic estimate. **Actual billed tokens are counted
+by each provider's own tokenizer and serving stack** — including any
+hidden system formatting — and may differ. Use UTC values as planning
+estimates, not as billing figures.
+
 # 🇯🇵 日本語版 README
 
 ## 概要
@@ -241,6 +293,26 @@ curl -X POST http://127.0.0.1:8000/utc/v0/token-count   -H "Content-Type: applic
 - バッチ処理 API
 - モデル比較ツール
 - 「Universal Token Series」シリーズ化
+
+## v0.2 差別化機能（日本語追記）
+
+- `POST /utc/v0/count/multi`：複数モデルを1回で横断計算します。
+  公開トークナイザーのあるモデルは正確値（`method: exact`）、ない
+  モデル（Claude 等）は近似値（`method: approximate`、推定である
+  ことを示す `note` つき）で返します。近似はベンダーの実測値では
+  ありません。入力種別ごとの誤差実測は `docs/APPROX_ERROR.md` に
+  記録しています
+- `cost: true` で単価表に基づく USD／JPY の推定コストを返します。
+  出典と確認日、為替レートの出典と日付を必ず含みます
+- `POST /utc/v0/count/chat`：messages 配列の内容と構造オーバー
+  ヘッドを分けて返します（規則は OpenAI Cookbook に基づき、応答の
+  `note` に明記します）
+- **課金トークン数との区別**：本 API の値は公開トークナイザー
+  （tiktoken）またはヒューリスティクスによる推定です。実際の課金
+  トークン数は各プロバイダが自社の数え方で決定するため、一致
+  しないことがあります。請求額の算定ではなく、計画用途の見積もり
+  として使ってください
+
 
 ---
 

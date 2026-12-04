@@ -24,3 +24,26 @@ class TokenCountSuccessResponse(BaseModel):
     result: TokenCountResult
     meta: TokenCountMeta
 
+
+
+# --- UTC v0.2: 差別化機能（P1〜P4） -------------------------------------
+
+from typing import Any, List, Optional
+
+
+class MultiCountRequest(BaseModel):
+    text: str
+    models: Optional[List[str]] = None
+    cost: bool = False
+    output_tokens: Optional[int] = None
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+    name: Optional[str] = None
+
+
+class ChatCountRequest(BaseModel):
+    model: str
+    messages: List[ChatMessage]
