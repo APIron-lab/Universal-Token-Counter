@@ -8,18 +8,29 @@ import langdetect
 import tiktoken
 
 # 対応モデルと encoding 名のマッピング（UTC v0.1仕様）
+#
+# 照合記録（2026-12-04）: 全エントリを公式 tiktoken の
+# tiktoken.encoding_for_model(model).name と突合した（tiktoken 0.12.0）。
+# gpt-4-turbo は公式定義では cl100k_base であり、v0.1 のマッピング
+# （o200k_base）は誤りだったため修正した。詳細は docs/ENCODINGS.md。
+# なお gpt-4-turbo の「トークン数の正確値」と「コスト換算の可否」は
+# 別問題であり、単価が未確認の間は pricing 側で換算対象外のままとする。
 SUPPORTED_MODELS: Dict[str, str] = {
     "gpt-4o": "o200k_base",
     "gpt-4.1": "o200k_base",
     "gpt-4.1-mini": "o200k_base",
-    "gpt-4-turbo": "o200k_base",
+    "gpt-4-turbo": "cl100k_base",
     "gpt-4": "cl100k_base",
     "gpt-3.5-turbo": "cl100k_base",
 }
 
-# 入力制限（UTC v0.1仕様）
+# 入力制限（UTC v0.1仕様。v0.2 の制限もここに集約する）
 MAX_CHAR_COUNT: int = 100_000
 MAX_BYTES: int = 512 * 1024  # 512KB
+# v0.2: 1 リクエストで同時計算できるモデル数の上限（count/multi）
+MAX_MODELS: int = 10
+# v0.2: 1 リクエストで受け付けるチャットメッセージ数の上限（count/chat）
+MAX_MESSAGES: int = 100
 
 
 class UtcErrorCode:
@@ -115,4 +126,3 @@ def count_tokens(model: str, text: str, *, version: str = "0.1.0") -> Dict[str, 
     }
 
     return {"result": result, "meta": meta}
-

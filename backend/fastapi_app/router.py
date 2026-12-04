@@ -208,3 +208,30 @@ def _emit_utc_structured_log_error(
         extra=None,
     )
 
+
+
+# --- UTC v0.2: 差別化機能エンドポイント（P1〜P4） -------------------------
+
+from core.multi_counter import count_chat, count_multi
+from .schemas import ChatCountRequest, MultiCountRequest
+
+
+@router.post("/count/multi")
+async def token_count_multi(req: MultiCountRequest) -> Dict[str, Any]:
+    """P1/P2/P4: 複数モデルの同時計算（任意でコスト換算つき）。
+
+    応答は既存と同じ result + meta 形式。UtcError は専用ハンドラが処理する。
+    """
+    return count_multi(
+        req.text,
+        req.models,
+        include_cost=req.cost,
+        output_tokens=req.output_tokens,
+    )
+
+
+@router.post("/count/chat")
+async def token_count_chat(req: ChatCountRequest) -> Dict[str, Any]:
+    """P3: messages 配列の実効トークン数（内容＋構造オーバーヘッド）。"""
+    messages = [m.model_dump(exclude_none=True) for m in req.messages]
+    return count_chat(req.model, messages)
