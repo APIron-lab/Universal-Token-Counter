@@ -77,3 +77,44 @@ def test_unpriced_model_cost_unavailable():
     cost = data["result"]["results"][0]["cost"]
     assert cost["price_available"] is False
     assert "usd" not in cost
+
+
+# --- 制限: 同時計算モデル数の上限 ---------------------------------------
+
+from core.token_counter import MAX_MODELS
+
+
+def test_too_many_models_rejected():
+    with pytest.raises(UtcError) as e:
+        count_multi("hi", ["gpt-4o"] * (MAX_MODELS + 1))
+    assert e.value.code == "PAYLOAD_TOO_LARGE"
+
+
+def test_max_models_allowed():
+    data = count_multi("hi", ["gpt-4o"] * MAX_MODELS)
+    assert len(data["result"]["results"]) == MAX_MODELS
+
+
+# --- 項目6: 汎用ヒューリスティクスの明示 --------------------------------
+
+
+def test_approximate_entry_labelled_as_generic_heuristic():
+    data = count_multi("hello world", ["claude"])
+    entry = data["result"]["results"][0]
+    assert entry["estimator"] == "generic_character_heuristic"
+    # モデル固有の推定ではないことが note で明示される
+    assert "NOT a model-specific estimate" in entry["note"]
+    assert "Generic" in entry["note"]
+
+
+# --- 項目4: GPT-4 Turbo の符号化は公式 tiktoken 定義（cl100k_base） -----
+
+
+def test_gpt4_turbo_uses_cl100k_base():
+    text = "GPT-4 Turbo token counting must follow the official definition."
+    data = count_multi(text, ["gpt-4-turbo"])
+    entry = data["result"]["results"][0]
+    assert entry["encoding"] == "cl100k_base"
+    assert entry["method"] == "exact"
+    assert entry["tokens"] == len(
+        tiktoken.get_encoding("cl100k_base").encode(text))

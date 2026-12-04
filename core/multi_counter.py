@@ -2,9 +2,14 @@
 
 - P1: 複数モデルの同時計算。正確値（tiktoken で得られる符号化）と
   近似値（公開トークナイザーがないモデル向け）を分離し、近似には
-  method="approximate" と note を必ず付ける。
-- P3: チャット形式（messages 配列）のオーバーヘッド計算。
+  method="approximate" と note を必ず付ける。近似は全モデル共通の
+  汎用ヒューリスティクスであり、モデル固有の推定ではない。
+- P3: チャット形式（messages 配列）のオーバーヘッド計算。結果は
+  公開レシピに基づく推定値であり、method="recipe_estimate" とする。
 - P4: 文字数・バイト数・トークン数の併記。
+
+制限（定数は core.token_counter に集約）: テキストは MAX_CHAR_COUNT /
+MAX_BYTES、同時計算モデル数は MAX_MODELS、メッセージ数は MAX_MESSAGES。
 
 重要: 本モジュールが返すトークン数は、公開トークナイザー（tiktoken）
 または文字種別ヒューリスティクスによる推定である。実際の API 課金
@@ -25,6 +30,8 @@ from .pricing import estimate_cost
 from .token_counter import (
     MAX_BYTES,
     MAX_CHAR_COUNT,
+    MAX_MESSAGES,
+    MAX_MODELS,
     SUPPORTED_MODELS,
     UtcError,
     UtcErrorCode,
@@ -57,10 +64,16 @@ APPROXIMATE_MODELS: Dict[str, str] = {
 DEFAULT_MODELS: List[str] = ["gpt-4o", "gpt-4", "claude", "gemini"]
 
 APPROX_NOTE = (
-    "Estimated with a character-class heuristic calibrated on public BPE "
-    "tokenizers; not the vendor tokenizer. Error rates by input type are "
-    "recorded in docs/APPROX_ERROR.md."
+    "Generic character-class heuristic shared by all models without a "
+    "public tokenizer. This is NOT a model-specific estimate of the "
+    "vendor's tokenizer; it only approximates how public BPE tokenizers "
+    "behave on average. Error rates by input type are recorded in "
+    "docs/APPROX_ERROR.md."
 )
+
+# 近似エントリに付ける推定方式のラベル（汎用ヒューリスティクスである
+# ことを機械可読にも明示する）
+GENERIC_ESTIMATOR = "generic_character_heuristic"
 
 # ---------------------------------------------------------------------------
 # ヒューリスティクス推定（文字種別ごとの係数）
@@ -132,6 +145,7 @@ def _count_for_model(model: str, text: str) -> Dict[str, Any]:
             "encoding": None,
             "tokens": estimate_tokens_heuristic(text),
             "method": "approximate",
+            "estimator": GENERIC_ESTIMATOR,
             "note": APPROX_NOTE,
         }
     raise UtcError(UtcErrorCode.UNSUPPORTED_MODEL, f"Unsupported model: {model}")
@@ -163,6 +177,7 @@ def count_multi(
     """複数モデルのトークン数を 1 回で返す。result + meta 形式。
 
     - models 省略時は DEFAULT_MODELS
+    - 同時計算できるモデル数は MAX_MODELS まで
     - include_cost=True の場合、各エントリに cost を付ける
       （単価未確認のモデルは price_available=False で換算しない）
     - result には characters / bytes を併記する（P4）
@@ -171,6 +186,11 @@ def count_multi(
     _validate_text(text)
 
     model_list = list(models) if models else list(DEFAULT_MODELS)
+    if len(model_list) > MAX_MODELS:
+        raise UtcError(
+            UtcErrorCode.PAYLOAD_TOO_LARGE,
+            f"Too many models: {len(model_list)} (max {MAX_MODELS})",
+        )
     for m in model_list:
         if not isinstance(m, str):
             raise UtcError(UtcErrorCode.INVALID_TYPE, "models must be strings")
@@ -207,22 +227,71 @@ def _contains_japanese(text: str) -> bool:
 # 規則の出典: OpenAI Cookbook "How to count tokens with tiktoken"
 #   - gpt-4o / gpt-4 / gpt-3.5-turbo 系: メッセージごとに 3 tokens、
 #     name がある場合は +1 token、末尾に生成開始分として +3 tokens
-# この規則は OpenAI の公開レシピに基づく。他ベンダーの構造オーバー
-# ヘッドは公表されていないため、近似モデルでは同じ構造分を仮定し、
-# method="approximate" として返す。
+# この規則は公開レシピに基づく推定であり、内容部分のトークン化が
+# 正確でも、合計は「レシピに基づく推定値」であって実課金の保証では
+# ない。そのため結果の method は常に "recipe_estimate" とし、内容部分
+# の数え方を content_method（exact / approximate）で別に示す。
 # ---------------------------------------------------------------------------
 
 CHAT_RULE_NOTE = (
-    "Overhead rule follows the OpenAI Cookbook (How to count tokens with "
-    "tiktoken): 3 tokens per message, +1 if a name is present, plus 3 "
-    "priming tokens at the end. Other vendors do not publish their chat "
-    "overhead rules; for non-OpenAI models the same structural overhead "
-    "is assumed and the result is marked approximate."
+    "Estimate based on a public recipe (OpenAI Cookbook, 'How to count "
+    "tokens with tiktoken'): 3 tokens per message, +1 if a name is "
+    "present, plus 3 priming tokens at the end. This is a recipe-based "
+    "estimate, not an exact billed count: providers do not publish their "
+    "full chat formatting, may add hidden system content, and bill by "
+    "their own counting. Do not treat the total as a guaranteed "
+    "billed-token figure for any vendor."
 )
 
 _TOKENS_PER_MESSAGE = 3
 _TOKENS_PER_NAME = 1
 _PRIMING_TOKENS = 3
+
+# チャットメッセージとして受け付けるフィールド。これ以外のフィールド
+# （tool_calls、function_call 等）は黙って捨てず、明示的に拒否する。
+_ALLOWED_MESSAGE_KEYS = frozenset({"role", "content", "name"})
+
+
+def _validate_messages(messages: Sequence[Any]) -> None:
+    """全メッセージの構造と合計サイズを、トークン化の前に検証する。
+
+    サイズは「数える全フィールド」（role / content / name）の合計で
+    測る。content だけを測ると、role や name に大きな文字列を入れる
+    ことで上限を回避できてしまうためである。
+    """
+    total_chars = 0
+    total_bytes = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise UtcError(
+                UtcErrorCode.INVALID_TYPE,
+                "each message must be an object with a string 'content'",
+            )
+        unknown = set(msg) - _ALLOWED_MESSAGE_KEYS
+        if unknown:
+            raise UtcError(
+                UtcErrorCode.INVALID_TYPE,
+                f"unsupported message field(s): {', '.join(sorted(unknown))}",
+            )
+        if not isinstance(msg.get("content"), str):
+            raise UtcError(
+                UtcErrorCode.INVALID_TYPE,
+                "each message must be an object with a string 'content'",
+            )
+        role = msg.get("role", "")
+        if not isinstance(role, str):
+            raise UtcError(UtcErrorCode.INVALID_TYPE, "role must be a string")
+        name = msg.get("name")
+        if name is not None and not isinstance(name, str):
+            raise UtcError(UtcErrorCode.INVALID_TYPE, "name must be a string")
+        for field in (role, msg["content"], name or ""):
+            total_chars += len(field)
+            total_bytes += len(field.encode("utf-8"))
+    if total_chars > MAX_CHAR_COUNT or total_bytes > MAX_BYTES:
+        raise UtcError(
+            UtcErrorCode.PAYLOAD_TOO_LARGE,
+            f"messages payload too large (chars={total_chars}, bytes={total_bytes})",
+        )
 
 
 def count_chat(
@@ -231,7 +300,13 @@ def count_chat(
     *,
     version: str = "0.2.0",
 ) -> Dict[str, Any]:
-    """messages 配列の実効トークン数（内容＋構造オーバーヘッド）を返す。"""
+    """messages 配列の実効トークン数（内容＋構造オーバーヘッド）を返す。
+
+    結果は公開レシピに基づく推定値であり、method は常に
+    "recipe_estimate" とする。内容部分の数え方は content_method に
+    示す（公開トークナイザーがある場合は "exact"、ない場合は
+    汎用ヒューリスティクスによる "approximate"）。
+    """
     started_at = time.perf_counter()
 
     if not isinstance(model, str):
@@ -240,6 +315,14 @@ def count_chat(
         raise UtcError(UtcErrorCode.UNSUPPORTED_MODEL, f"Unsupported model: {model}")
     if not isinstance(messages, (list, tuple)) or len(messages) == 0:
         raise UtcError(UtcErrorCode.EMPTY_TEXT, "messages must be a non-empty list")
+    if len(messages) > MAX_MESSAGES:
+        raise UtcError(
+            UtcErrorCode.PAYLOAD_TOO_LARGE,
+            f"Too many messages: {len(messages)} (max {MAX_MESSAGES})",
+        )
+
+    # 構造と合計サイズの検証はトークン化ループの前にすべて済ませる
+    _validate_messages(messages)
 
     encoding_name = SUPPORTED_MODELS.get(model)
     enc = tiktoken.get_encoding(encoding_name) if encoding_name else None
@@ -249,28 +332,20 @@ def count_chat(
     overhead_tokens = _PRIMING_TOKENS
 
     for msg in messages:
-        if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
-            raise UtcError(
-                UtcErrorCode.INVALID_TYPE,
-                "each message must be an object with a string 'content'",
-            )
         role = msg.get("role", "")
-        if not isinstance(role, str):
-            raise UtcError(UtcErrorCode.INVALID_TYPE, "role must be a string")
         content = msg["content"]
+        name = msg.get("name")
 
         if enc is not None:
             c_tokens = len(enc.encode(role)) + len(enc.encode(content))
-            if msg.get("name"):
-                c_tokens += len(enc.encode(str(msg["name"])))
+            if name:
+                c_tokens += len(enc.encode(name))
         else:
             c_tokens = estimate_tokens_heuristic(role + content)
-            if msg.get("name"):
-                c_tokens += estimate_tokens_heuristic(str(msg["name"]))
+            if name:
+                c_tokens += estimate_tokens_heuristic(name)
 
-        msg_overhead = _TOKENS_PER_MESSAGE + (
-            _TOKENS_PER_NAME if msg.get("name") else 0
-        )
+        msg_overhead = _TOKENS_PER_MESSAGE + (_TOKENS_PER_NAME if name else 0)
         overhead_tokens += msg_overhead
         content_tokens += c_tokens
         per_message.append(
@@ -279,8 +354,6 @@ def count_chat(
 
     total = content_tokens + overhead_tokens
     joined = "\n".join(str(m.get("content", "")) for m in messages)
-    if len(joined) > MAX_CHAR_COUNT or len(joined.encode("utf-8")) > MAX_BYTES:
-        raise UtcError(UtcErrorCode.PAYLOAD_TOO_LARGE, "messages payload too large")
 
     result: Dict[str, Any] = {
         "model": model,
@@ -289,7 +362,10 @@ def count_chat(
         "content_tokens": content_tokens,
         "overhead_tokens": overhead_tokens,
         "per_message": per_message,
-        "method": "exact" if enc is not None else "approximate",
+        "method": "recipe_estimate",
+        "content_method": "exact" if enc is not None else "approximate",
         "note": CHAT_RULE_NOTE,
     }
+    if enc is None:
+        result["estimator"] = GENERIC_ESTIMATOR
     return {"result": result, "meta": _meta(joined, started_at, version)}

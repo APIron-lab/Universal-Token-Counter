@@ -33,3 +33,30 @@ def test_unpriced_model_not_estimated():
 def test_approximate_model_not_priced():
     cost = estimate_cost("claude", 1000)
     assert cost["price_available"] is False
+
+
+# --- Codex P2-2: 負数トークンの不変条件 --------------------------------
+
+import pytest
+
+
+def test_negative_output_tokens_rejected():
+    with pytest.raises(ValueError):
+        estimate_cost("gpt-4o", 1_000, -1)
+
+
+def test_negative_input_tokens_rejected():
+    with pytest.raises(ValueError):
+        estimate_cost("gpt-4o", -1_000)
+
+
+def test_negative_tokens_rejected_even_for_unpriced_model():
+    # 不変条件は単価表の有無より先に強制される
+    with pytest.raises(ValueError):
+        estimate_cost("claude", 1_000, -5)
+
+
+def test_zero_output_tokens_allowed():
+    cost = estimate_cost("gpt-4o", 1_000_000, 0)
+    assert cost["usd"] == 2.50
+    assert cost["output_tokens"] == 0

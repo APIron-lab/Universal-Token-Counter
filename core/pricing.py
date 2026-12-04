@@ -24,6 +24,8 @@ PRICE_TABLE: Dict[str, Dict[str, float]] = {
     "gpt-3.5-turbo": {"input": 0.50, "output": 1.50},
     # gpt-4-turbo ($10 / $30) は 2026-12-04 の確認で出典ページから
     # 直接読み取れなかったため、仕様 §1.2「未確認のモデルは含めない」に従い未収録。
+    # これはコスト換算だけの話であり、トークン数の符号化（cl100k_base、
+    # 公式 tiktoken 定義と照合済み）とは無関係である（docs/ENCODINGS.md）。
 }
 
 # 為替レート（コード内保持。自動取得は行わない）
@@ -46,7 +48,14 @@ def estimate_cost(
     - output_tokens が None の場合は入力分のみを換算し、その旨を明示する
     - 返値はあくまで推定。実際の課金トークン数はプロバイダ側の数え方で
       決まる（core.multi_counter.BILLING_NOTE を参照）
+    - 不変条件: トークン数は非負。負数が渡された場合は ValueError を
+      送出する（API 層ではリクエストスキーマの ge=0 でも検証される）
     """
+    if input_tokens < 0:
+        raise ValueError("input_tokens must be non-negative")
+    if output_tokens is not None and output_tokens < 0:
+        raise ValueError("output_tokens must be non-negative")
+
     price = PRICE_TABLE.get(model)
     if price is None:
         return {
